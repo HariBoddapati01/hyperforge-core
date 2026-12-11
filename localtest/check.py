@@ -1,6 +1,7 @@
 """Assert that terraform apply produced the host the profile demands:
 usage: check.py <hypervisor> <run_id>"""
 
+import base64
 import os
 import sys
 
@@ -8,6 +9,36 @@ import boto3
 import yaml
 
 REGION = os.environ.get("AWS_REGION", "us-east-2")
+
+
+def check_user_data(ec2, instance_id, platform):
+    """The host userdata must honour the sentinel contract wait-for-guest.sh
+    relies on: 'started' only after every step succeeded, 'failed' otherwise."""
+    attr = ec2.describe_instance_attribute(InstanceId=instance_id, Attribute="userData")
+    user_data = base64.b64decode(attr["UserData"]["Value"]).decode()
+
+    if platform == "windows":
+        assert user_data.lstrip().startswith("<powershell>"), "windows userdata is not a <powershell> block"
+        assert "try {" in user_data and "} catch {" in user_data, "windows userdata has no try/catch"
+        body, _, catch = user_data.partition("} catch {")
+        assert "guest-started" in body and "guest-started" not in catch, "started sentinel misplaced"
+        assert "guest-failed" in catch, "catch block does not write the failed sentinel"
+        return
+
+    assert user_data.startswith("#cloud-config"), "linux userdata is not cloud-config"
+    cfg = yaml.safe_load(user_data)
+    scripts = [f for f in cfg.get("write_files", []) if f["path"] == "/opt/hyperforge/start-guest.sh"]
+    assert len(scripts) == 1, "start-guest.sh not written by cloud-init"
+    script = scripts[0]["content"]
+    assert cfg["runcmd"] == ["/opt/hyperforge/start-guest.sh"], (
+        f"runcmd must only invoke the fail-fast script, got {cfg['runcmd']!r}"
+    )
+    assert "set -euo pipefail" in script, "start-guest.sh is not fail-fast"
+    assert "hyperforge-guest-failed" in script.split("\n", 6)[3], "no ERR trap writing the failed sentinel"
+    lines = [l.strip() for l in script.splitlines() if l.strip() and not l.strip().startswith("#")]
+    started = [i for i, l in enumerate(lines) if l == "touch /var/run/hyperforge-guest-started"]
+    assert len(started) == 1, "started sentinel must be written exactly once"
+    assert started[0] >= len(lines) - 2, "started sentinel must be the last step"
 
 
 def main():
@@ -34,6 +65,8 @@ def main():
     assert tags.get("ephemeral-test") == "true", "missing ephemeral-test tag"
     assert "ttl-expires-at" in tags, "missing ttl-expires-at tag (reaper contract)"
     assert tags.get("Name") == f"hyperforge-{hv}-{run_id}", f"Name tag {tags.get('Name')!r}"
+
+    check_user_data(ec2, inst["InstanceId"], profile["platform"])
 
     lifecycle = inst.get("InstanceLifecycle", "ondemand")
     want = profile["purchase"]
